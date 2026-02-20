@@ -5,13 +5,14 @@ import re
 import os
 from collections import Counter
 import torch
+from collections import Counter
+import math
 torch.set_default_device('cpu')
 
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from utils.evaluate_results import NO_ANSWER_MARKER, evaluate_results
 
 from transformers import pipeline
-print("[INIT] about to load QA roberta model...")
 
 QA_MODEL_NAME = "deepset/roberta-base-squad2"
 
@@ -25,12 +26,10 @@ qa_pipe = pipeline(
     handle_impossible_answer=True
 )
 
-print("[INIT] QA pipeline ready")
 
 
-print("[INIT] about to load LLaMA...")
 
-# -------------------- Model Loading & Optimization --------------------
+# Model Loading & Optimization 
 model_name = 'meta-llama/Llama-3.2-3B-Instruct'
 tokenizer = AutoTokenizer.from_pretrained(model_name, token=True)
 
@@ -41,47 +40,45 @@ model = AutoModelForCausalLM.from_pretrained(model_name, token=True)
 model.config.pad_token_id = tokenizer.eos_token_id
 tokenizer.pad_token_id = tokenizer.eos_token_id
 model.eval()
-print("[INIT] LLaMA model ready")
 
 
-# --- OPTIMIZATION START: Critical for CPU Speed ---
+#  Optimization 
 try:
     # Limit threads to prevent CPU contention
     torch.set_num_threads(max(1, min(8, (os.cpu_count() or 4))))
 except Exception:
     pass
 
-# Dynamic Quantization: Makes the model run 2x-3x faster on CPU
 model = torch.quantization.quantize_dynamic(model, {torch.nn.Linear}, dtype=torch.qint8)
-# --- OPTIMIZATION END ---
 
 
 def squad_qa(data_filename):
 
     QA_ACCEPT_SCORE_ENTITY = 0.60
-    QA_ACCEPT_SCORE_OTHER  = 0.45
+    QA_ACCEPT_SCORE_OTHER  = 0.40
 
-    QA_EARLY_NOANS_ENTITY = 0.20   # אם QA נמוך מזה בשאלת entity -> NO ANSWER מיד
-    QA_EARLY_NOANS_OTHER  = 0.10   # לשאלות אחרות, פחות אגרסיבי
+    QA_EARLY_NOANS_ENTITY = 0.20   
+    QA_EARLY_NOANS_OTHER  = 0.05  
 
 
     FINAL_SPAN_THRESHOLD = 0.70
-    QA_ACCEPT_SCORE_HASANS = 0.55   # אפשר לכוון
-    QA_REJECT_SCORE_NOANS  = 0.20   # אם מתחת -> נטייה ל-NO ANSWER
+  
+
+    print("[final ran]", QA_ACCEPT_SCORE_OTHER, QA_EARLY_NOANS_OTHER)
+
 
     df = pd.read_csv(data_filename)
     imp = df["is_impossible"].astype(str).str.lower().eq("true")
     print(f"sample breakdown: NoAns={int(imp.sum())}, HasAns={int((~imp).sum())}, total={len(df)}")
 
 
-    # --------- text utils ---------
+    # text utils
     def norm(s: str) -> str:
         s = (s or "").strip()
         s = re.sub(r"\s+", " ", s)
         s = s.strip(" \t\r\n\"'“”‘’.,;:()[]{}")
         return s
 
-    # תופס גם קיצורים עם נקודות כמו U.S. / U.N. כטוקן אחד
     TOKEN_RE = re.compile(
         r"(?:[A-Za-z](?:\.[A-Za-z])+\.?)|[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*"
     )
@@ -116,17 +113,8 @@ def squad_qa(data_filename):
     }
 
 
-    NEG_MARKERS = {
-        "not","no","never","none","neither",
-        "only","except","without",
-        "isnt","arent","wasnt","werent",
-        "dont","doesnt","didnt",
-        "cant","cannot","wont",
-        "shouldnt","couldnt","wouldnt",
-        "hasnt","havent","hadnt"
-    }
+
     
-    NEG_WORDS = {"not","no","never","without","except","only"}
     NUMBER_WORDS = {
             "one","two","three","four","five","six","seven","eight","nine","ten",
             "eleven","twelve","thirteen","fourteen","fifteen","sixteen","seventeen","eighteen","nineteen","twenty"
@@ -137,6 +125,275 @@ def squad_qa(data_filename):
         "there","here","then","than","this","these","those"
     }
 
+
+    def should_abstain(question: str, context_full: str, ctx_sel: str, span: str) -> bool:
+        """
+        True => return NO ANSWER
+        False => keep span
+        """
+
+        question = question or ""
+        context_full = context_full or ""
+        ctx_sel = ctx_sel or ""
+        span = clean_edges(span or "")
+
+        if (not span) or span.upper() == "NO ANSWER" or span.upper() == NO_ANSWER_MARKER:
+            return True
+
+        span_low = span.lower()
+
+        ql = question.lower().strip()
+        is_entity_q = (
+            ql.startswith(("where", "who", "which"))
+            or ("which city" in ql) or ("which country" in ql) or ("which company" in ql)
+            or ("what is the name" in ql) or ql.startswith("what name")
+        )
+
+        if len(tokenize_words(span)) <= 4 and not is_entity_q:
+            pass
+
+
+        if span_low in {"yes", "no", "yes or no"}:
+            return False
+
+        # Acronyms like NP / PSPACE / DVB-S2 shouldn't be blocked aggressively
+        if re.fullmatch(r"[A-Z]{2,12}(?:-[A-Z0-9]{1,12})*", span):
+            return False
+
+        ql = question.lower().strip()
+
+        def is_entity_like_span(s: str) -> bool:
+            s = (s or "").strip()
+            if not s:
+                return False
+            # Acronym / code-like (NP, PSPACE, DVB-S2)
+            if re.fullmatch(r"[A-Z]{2,12}(?:-[A-Z0-9]{1,12})*", s):
+                return True
+            # Proper noun-ish: starts with capital OR multiword with capitals
+            if s[0].isupper():
+                return True
+            if any(w and w[0].isupper() for w in s.split()):
+                return True
+            return False
+
+        YEAR_RE = re.compile(r"\b(1[5-9]\d{2}|20\d{2})\b")
+        NUM_RE  = re.compile(r"\b\d[\d,\.]*\b")
+
+        # helpers: word-boundary checks
+        def has_word(text: str, w: str) -> bool:
+            return re.search(rf"\b{re.escape(w)}\b", (text or "").lower()) is not None
+
+        def split_sents(text: str):
+            parts = re.split(r"(?<=[.!?])\s+|\n+", text or "")
+            return [p.strip() for p in parts if p.strip()]
+
+        def best_support_sentence(text: str) -> str:
+            sp = span.lower()
+            sents = [s for s in split_sents(text) if sp in s.lower()]
+            if not sents:
+                return ""
+            q_set = {t for t in tokenize_words(question) if t not in STOP and len(t) >= 3}
+            def score(sent: str):
+                s_set = {t for t in tokenize_words(sent) if t not in STOP and len(t) >= 3}
+                return (len(q_set & s_set), -len(sent))
+            sents.sort(key=score, reverse=True)
+            return sents[0]
+
+        sent = best_support_sentence(ctx_sel) or best_support_sentence(context_full) or ""
+        if not sent:
+            return True
+        
+        sent_l = sent.lower()
+        
+        # soften abstain for short, non-entity spans (saves HasAns) — but require some question overlap
+        if len(tokenize_words(span)) <= 4 and (not is_entity_q):
+            if span_low in sent_l:
+                q_set = {t for t in tokenize_words(question) if t not in STOP and len(t) >= 3}
+                s_set = {t for t in tokenize_words(sent)     if t not in STOP and len(t) >= 3}
+                if len(q_set & s_set) >= 1:
+                    return False
+
+
+        is_entity_q = (
+            ql.startswith(("where", "who", "which"))
+            or ("which city" in ql) or ("which country" in ql) or ("which company" in ql)
+            or ("what is the name" in ql) or ql.startswith("what name")
+        )
+
+        expects_num = (
+            ql.startswith(("how many", "how much", "when"))
+            or ("what year" in ql) or ("in what year" in ql)
+        )
+
+                
+
+        anchors = set()
+        anchors |= {m.group(0).lower().rstrip("'s") for m in re.finditer(r"\b[A-Z][a-z]{2,}\b", question)}
+        anchors |= {m.group(0).lower() for m in re.finditer(r"\b[A-Z]{2,}\b", question)}
+        anchors |= {re.sub(r"\D","", m.group(0)) for m in re.finditer(r"\b\d[\d,\.]*\b", question)}
+
+        sent_l = sent.lower()
+        #YEAR PRECISION: if question asks a specific year, span must contain that year as a whole token
+        q_years = re.findall(r"\b(1[5-9]\d{2}|20\d{2})\b", ql)
+        if q_years:
+            # allow decade questions like "1980s"
+            decade_in_q = any(re.search(rf"\b{y}s\b|\b{y}'s\b", ql) for y in q_years)
+            if not decade_in_q:
+                for y in q_years:
+                    # require exact word-boundary match in the answer span
+                    if re.search(rf"\b{re.escape(y)}\b", span) is None:
+                        return True
+
+
+        is_entity_q = (
+            ql.startswith(("where", "who", "which"))
+            or ("which city" in ql) or ("which country" in ql) or ("which company" in ql)
+            or ("what is the name" in ql) or ql.startswith("what name")
+        )
+
+        expects_num = (
+            ql.startswith(("how many", "how much", "when"))
+            or ("what year" in ql) or ("in what year" in ql)
+        )
+
+        # if question contains strong named anchors, require them in the supporting sentence
+        has_strong_anchor = any(a for a in anchors if (not a.isdigit()) and len(a) >= 3)
+
+        if has_strong_anchor and expects_num:
+            hit = 0
+            for a in anchors:
+                if not a:
+                    continue
+                if a.isdigit():
+                    if a in re.sub(r"\D","", sent_l):
+                        hit += 1
+                else:
+                    if re.search(r"\b" + re.escape(a) + r"\b", sent_l):
+                        hit += 1
+            if hit == 0:
+                return True
+
+
+        is_entity_q = (
+            ql.startswith(("where", "who", "which"))
+            or ("which city" in ql) or ("which country" in ql) or ("which company" in ql)
+            or ("what is the name" in ql) or ql.startswith("what name")
+        )
+
+        sent_l = sent.lower()
+        if is_entity_q and anchors and (not is_entity_like_span(span)):
+            hit = 0
+            for a in anchors:
+                if not a:
+                    continue
+                if a.isdigit():
+                    if a in re.sub(r"\D","", sent_l):
+                        hit += 1
+                else:
+                    if re.search(r"\b" + re.escape(a) + r"\b", sent_l):
+                        hit += 1
+            if hit == 0:
+                return True
+
+
+        sent_l = sent.lower()
+        # past/future contradiction 
+        if has_word(ql, "past") and has_word(sent_l, "future"):
+            return True
+        if has_word(ql, "future") and has_word(sent_l, "past"):
+            return True
+
+
+        # overlap gate 
+        q_set = {t for t in tokenize_words(question) if t not in STOP and len(t) >= 3}
+        s_set = {t for t in tokenize_words(sent)     if t not in STOP and len(t) >= 3}
+
+        is_entity_q = (
+            ql.startswith(("where", "who")) or
+            "which city" in ql or "which country" in ql or "which company" in ql or
+            "what is the name" in ql or ql.startswith("what name")
+        )
+        expects_num = ql.startswith(("how many", "how much", "when")) or ("what year" in ql) or ("in what year" in ql)
+
+        if q_set and len(q_set & s_set) == 0:
+            if not (is_entity_q or expects_num):
+                return True
+
+        # hard negation/qualifiers must appear 
+        hard_in_q = set(tokenize_words(question)) & HARD_Q_WORDS
+        if hard_in_q:
+            s_words = set(tokenize_words(sent))
+            if (len(tokenize_words(span)) <= 6) and not (hard_in_q & s_words):
+                return True
+
+        # qualifiers that SQuAD2 loves to flip
+        qual_words = ["additional", "within", "short", "dependent", "required", "never"]
+        for w in qual_words:
+            if has_word(ql, w) and not has_word(sent_l, w):
+                # "dependent" is tricky because "independent" contains it as substring,
+                # but has_word() fixes that.
+                return True
+
+        # antonym traps
+        if has_word(ql, "dependent") and has_word(sent_l, "independent"):
+            return True
+        if has_word(ql, "short") and (has_word(sent_l, "long") or has_word(sent_l, "lengthy")):
+            return True
+
+        # definitional acronym questions: must actually define it e.g. "What does MAS stand for?"
+        if ("stand for" in ql) or ("stands for" in ql) or ("abbreviat" in ql):
+            acrs = re.findall(r"\b[A-Z]{2,10}\b", question)  # from original question casing
+            ok_acr = any(re.search(rf"\b{re.escape(a)}\b", sent, flags=re.IGNORECASE) for a in acrs) if acrs else False
+            ok_def = ("stand for" in sent_l) or ("stands for" in sent_l) or ("abbreviat" in sent_l) or ("short for" in sent_l)
+            if not (ok_acr and ok_def):
+                return True
+
+        # "extend from" trap: sentence must include "from" 
+        if ("extend from" in ql) and not has_word(sent_l, "from"):
+            return True
+
+        #  time/year/number constraints
+        if ("what year" in ql) or ("in what year" in ql) or ("which year" in ql):
+            if not YEAR_RE.search(span):
+                return True
+
+        if ql.startswith("when"):
+            has_year = YEAR_RE.search(span) is not None
+            has_month = any(m in span.lower() for m in MONTHS)
+            if not (has_year or has_month):
+                return True
+
+        if ql.startswith("how many") or ql.startswith("how much"):
+            if not looks_like_date_or_num(span):
+                return True
+
+        # numeric condition in question must appear in supporting sentence 
+        q_nums = NUM_RE.findall(question)
+        q_nums = [n for n in q_nums if ("," in n) or (len(re.sub(r"\D", "", n)) >= 2)]
+        if q_nums:
+            sent_flat = sent_l.replace(",", "")
+            for n in q_nums:
+                if n.replace(",", "") not in sent_flat:
+                    return True
+
+        # list questions: cardinality sanity 
+        if re.search(r"\b(three|four)\b", ql):
+            # "X or Y" is almost always too short for three/four
+            if " or " in span_low:
+                return True
+            toks = tokenize_words(span)
+            # still too short and no list markers
+            if len(toks) <= 3 and ("," not in span) and (" and " not in span_low):
+                return True
+
+        if re.search(r"\b(two|examples)\b", ql):
+            toks = tokenize_words(span)
+            if len(toks) <= 2 and ("," not in span) and (" and " not in span_low) and (" or " not in span_low):
+                return True
+
+
+        return False
+    
     def rule_based_answer(question: str, context_full: str) -> str | None:
         q = question or ""
         ql = q.lower()
@@ -170,38 +427,38 @@ def squad_qa(data_filename):
                     best = s
             return best
 
-        # --- (1) year questions with census (very common) ---
+        # year questions with census 
         year_q = any(p in ql for p in ("what year", "in what year", "which year", "from which year", "from what year"))
         if year_q and "census" in ql:
             m = re.search(r"\b(?:as of|according to|from|in)\s+the\s+(\d{4})\b[^.\n]{0,40}\bcensus\b", ctx, flags=re.IGNORECASE)
             if m:
                 return m.group(1)
 
-        # --- (2) where ... fled/flee to ... ---
+        #where ... fled/flee to ...
         if ql.startswith("where") and ("flee" in ql or "fled" in ql):
             m = re.search(r"\bfl(?:ee|ed)\s+to\s+([^,.;\n]+)", ctx, flags=re.IGNORECASE)
             if m:
                 return clean_edges(m.group(1))
 
-        # --- (3) “independent of what?” / “bounds independent of what?” ---
+        # “independent of what?” / “bounds independent of what?” 
         if "independent of what" in ql or ("independent" in ql and "of what" in ql):
             m = re.search(r"\bindependent of\s+(?:the\s+)?([^,.;\n]+)", ctx, flags=re.IGNORECASE)
             if m:
                 return clean_edges(m.group(1))
 
-        # --- (4) thesis/hypothesis: return the "<Name> thesis/hypothesis" phrase ---
+        # thesis/hypothesis: return the "<Name> thesis/hypothesis" phrase 
         if "thesis" in ql or "hypothesis" in ql:
             m = re.search(r"\b([A-Z][A-Za-z]+(?:[–-][A-Z][A-Za-z]+)?)\s+(thesis|hypothesis)\b", ctx)
             if m:
                 return clean_edges(m.group(0))
 
-        # --- (5) “what type/kind of X” where X appears in context as "<modifier> X" ---
+        # “what type/kind of X” where X appears in context as "<modifier> X" 
         if ("what type" in ql or "what kind" in ql) and "turing machine" in ql:
             m = re.search(r"\b[Aa]n?\s+[^,.;\n]{0,60}\bTuring machine\b", ctx)
             if m:
                 return clean_edges(m.group(0))
 
-        # --- (6) “two examples ...” often answered as “A or B” in the best supporting sentence ---
+        #  “two examples ...” often answered as “A or B” in the best supporting sentence 
         if re.search(r"\b(two|three|four|examples)\b", ql):
             sent = best_sent_by_overlap()
             if sent:
@@ -209,7 +466,7 @@ def squad_qa(data_filename):
                 if m:
                     return f"{m.group(1)} or {m.group(2)}"
 
-        # --- (7) “name associated with the eight ...” => grab “<Category> of <Region>” and drop the number ---
+        #  “name associated with the eight ...” => grab “<Category> of <Region>” and drop the number
         # generic: number-word + "<Capitalized Phrase> of ..."
         num_words = ["one","two","three","four","five","six","seven","eight","nine","ten","eleven","twelve"]
         for w in num_words:
@@ -219,7 +476,7 @@ def squad_qa(data_filename):
                     return clean_edges(m.group(1))
                 break
 
-        # --- (8) complexity class questions: choose the class from the sentence that best matches the question ---
+        # complexity class questions: choose the class from the sentence that best matches the question 
         if "complexity class" in ql:
             best = None
             best_score = -1
@@ -249,7 +506,7 @@ def squad_qa(data_filename):
         return None
 
 
-    HARD_Q_WORDS = {"not","never","only","except"}  # אם את עדיין רוצה להשאיר את הסט הקטן הזה
+    HARD_Q_WORDS = {"not","never","only","except"} 
 
     ACRONYM_RE = re.compile(r"\b(?:[A-Z]\.){2,}|[A-Z]{2,10}\b")
 
@@ -320,7 +577,6 @@ def squad_qa(data_filename):
         span = clean_edges(span)
         ql = (question or "").lower().strip()
 
-        # מספר/תאריך => להחזיר רק המספר/תאריך
         year_q = any(p in ql for p in (
             "what year", "in what year",
             "which year", "in which year",
@@ -351,7 +607,6 @@ def squad_qa(data_filename):
         
 
 
-        # what kind/type => לרוב המילה האחרונה היא המושג (Mediterranean וכו')
         if ("what kind" in ql) or ("what type" in ql) or ("what sort" in ql):
             toks_ = span.split()
             for L in range(1, 4):
@@ -359,12 +614,10 @@ def squad_qa(data_filename):
                 if suf and suf in context_full:
                     return suf
 
-        # where/which city => להרחיב שם מקום
         if ql.startswith("where") or ("which city" in ql):
             sent = sentence_containing_span_best(context_full, span, question) or ""
             span2 = expand_where_span(span, sent) if sent else span
 
-            # מחזירים "השם מקום" הכי סביר (בדרך כלל ה-last location phrase)
             loc_pat = r"(?:north|south|southern|northern|eastern|western|central)\s+[A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,3}|[A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,3}"
             locs = re.findall(loc_pat, span2)
             if locs:
@@ -377,17 +630,14 @@ def squad_qa(data_filename):
         sl = sent.lower()
         ql = (question or "").lower()
 
-        # (א) "name of ... border" -> להחזיר רק שם הגבול
         if "border" in ql:
             m = re.search(r"\b([A-Z][^.\n]*?\bborder)\b", sent)
             if m:
                 return clean_edges(m.group(1))
             
 
-        # (ב00) "business district" -> לבחור שם מהרשימה שלא נמצא בשאלה
         if ("business district" in ql) and ("what is the name" in ql):
             qlow = (question or "").lower()
-            # אוסף מועמדים שהם Proper Nouns (כולל /)
             cands = []
             for m in re.finditer(r"\b[A-Z][A-Za-z/]*(?:\s+[A-Z][A-Za-z/]*(?:/[A-Z][A-Za-z/]+)*){0,6}\b", sent):
                 name = clean_edges(m.group(0))
@@ -397,7 +647,6 @@ def squad_qa(data_filename):
                     continue
                 cands.append(name)
 
-            # העדפה לשמות "דיסטריקט" טיפוסיים
             for kw in ("Centre", "Center", "District", "Riverside", "Town"):
                 for c in cands:
                     if kw.lower() in c.lower():
@@ -406,14 +655,13 @@ def squad_qa(data_filename):
                 return cands[0]
 
             
-        # (ב0) "abbreviated" / "abbreviation" -> לרוב מופיע "abbreviated as X"
         if "abbreviat" in ql or "abbreviation" in ql:
             m = re.search(r"\babbreviat\w*\s+(?:as|to)\s+([A-Za-z0-9-]{2,12})\b",
                         sent, flags=re.IGNORECASE)
             if m:
                 return m.group(1)
 
-            # fallback: CamelCase כמו SoCal
+            # fallback
             m = re.search(r"\b([A-Z][a-z]+[A-Z][A-Za-z0-9]*)\b", sent)
             if m:
                 return m.group(1)
@@ -424,28 +672,24 @@ def squad_qa(data_filename):
                 return m.group(1)
 
 
-        # (ב) "standard" -> להחזיר את ה-X מתוך "X standard" (ולא HD)
         if "standard" in ql:
-            # הכי טוב: "uses the DVB-S2 standard"
             m = re.search(r"\buses?\s+(?:the\s+)?([A-Z]{2,}(?:-[A-Z0-9]+)*)\s+standard\b",
                         sent, flags=re.IGNORECASE)
             if m:
                 return m.group(1)
 
-            # fallback: "DVB-S2 standard"
+            # fallback
             m = re.search(r"\b([A-Z]{2,}(?:-[A-Z0-9]+)*)\s+standard\b", sent)
             if m:
                 return m.group(1)
             
 
-        # (ג) "what kind of climate" -> להחזיר X מתוך "X climate"
         if "kind of climate" in ql or "type of climate" in ql:
             sent2 = sentence_containing_span_best(context_full, span, question) or span
             m = re.search(r"\b(a\s+|an\s+|the\s+)?([A-Za-z]+)\s+climate\b", sent2, flags=re.IGNORECASE)
             if m:
                 return m.group(2)
 
-        # (ד) "kind of sport" -> להחזיר X מתוך "X sports"
         if "kind of sport" in ql or "type of sport" in ql:
             sent2 = sentence_containing_span_best(context_full, span, question) or span
             m = re.search(r"\b([A-Za-z]+)\s+sports\b", sent2, flags=re.IGNORECASE)
@@ -453,27 +697,22 @@ def squad_qa(data_filename):
                 return m.group(1)
             
 
-                # (ה) "formerly known as X" -> להחזיר X
         if "formerly known" in ql:
             m = re.search(r"\bformerly\s+known\s+as\s+([^.\n]+)", sent, flags=re.IGNORECASE)
             if m:
                 return clean_edges(m.group(1))
 
-        # (ו) "lower part of X" -> להחזיר X
         if "lower part of" in ql:
             m = re.search(r"\blower\s+part\s+of\s+([^.\n]+)", sent, flags=re.IGNORECASE)
             if m:
                 return clean_edges(m.group(1))
 
-        # (ז) thesis/hypothesis -> להחזיר את ה-"X thesis/hypothesis"
         if ("thesis" in ql) or ("hypothesis" in ql):
             m = re.search(r"\b([A-Z][A-Za-z]+(?:[–-][A-Z][A-Za-z]+)?)\s+(thesis|hypothesis)\b", sent)
             if m:
                 return clean_edges(m.group(0))
 
-        # (ח) "name of the border ..." -> להחזיר רק שם הגבול בלי תחילת המשפט
         if "border" in ql:
-            # עדיף לתפוס אחרי "is the ..."
             m = re.search(r"\b(?:is|was)\s+(?:the\s+)?([^.\n]*?\bborder)\b", sent)
             if m:
                 return clean_edges(m.group(1))
@@ -488,20 +727,14 @@ def squad_qa(data_filename):
         # U.S. -> US
         return [m.group(0).replace(".", "") for m in ACRONYM_RE.finditer(q or "")]
 
-    def contains_token_norm(text: str, token: str) -> bool:
-        # משווה בצורה “רכה”: מוריד נקודות ומפרידים
-        t = re.sub(r"\W+", "", (token or "").lower())
-        s = (text or "").lower().replace(".", " ")
-        return re.search(rf"\b{re.escape(t)}\b", s) is not None
+
 
     def sentence_containing_span(context: str, span: str) -> str:
-        # מספיק לנו sentence גס לפי .!? או שורות
         if not context or not span:
             return ""
         idx = context.lower().find(span.lower())
         if idx == -1:
             return ""
-        # מוצאים גבולות sentence
         start = 0
         for m in re.finditer(r"[.!?]\s+|\n+", context):
             end = m.end()
@@ -527,182 +760,14 @@ def squad_qa(data_filename):
 
         def score(sent):
             s_set = set(t for t in tokenize_words(sent) if t not in STOP and len(t) >= 3)
-            return (len(q_set & s_set), -len(sent))  # יותר overlap, ואם תיקו – משפט קצר יותר
+            return (len(q_set & s_set), -len(sent)) 
 
         sents.sort(key=score, reverse=True)
         return sents[0]
 
 
 
-    def should_abstain(question: str, context_full: str, ctx_sel: str, span: str) -> bool:
-        """
-        True => return NO ANSWER
-        False => keep span
-        """
 
-        question = question or ""
-        context_full = context_full or ""
-        ctx_sel = ctx_sel or ""
-        span = clean_edges(span or "")
-
-        if (not span) or span.upper() == "NO ANSWER" or span.upper() == NO_ANSWER_MARKER:
-            return True
-
-        span_low = span.lower()
-        if span_low in {"yes", "no", "yes or no"}:
-            return False
-
-        # Acronyms like NP / PSPACE / DVB-S2 shouldn't be blocked aggressively
-        if re.fullmatch(r"[A-Z]{2,12}(?:-[A-Z0-9]{1,12})*", span):
-            return False
-
-        ql = question.lower().strip()
-
-        YEAR_RE = re.compile(r"\b(1[5-9]\d{2}|20\d{2})\b")
-        NUM_RE  = re.compile(r"\b\d[\d,\.]*\b")
-
-        # ---- helpers: word-boundary checks (חשוב ל-dependent vs independent!) ----
-        def has_word(text: str, w: str) -> bool:
-            return re.search(rf"\b{re.escape(w)}\b", (text or "").lower()) is not None
-
-        def split_sents(text: str):
-            parts = re.split(r"(?<=[.!?])\s+|\n+", text or "")
-            return [p.strip() for p in parts if p.strip()]
-
-        def best_support_sentence(text: str) -> str:
-            sp = span.lower()
-            sents = [s for s in split_sents(text) if sp in s.lower()]
-            if not sents:
-                return ""
-            q_set = {t for t in tokenize_words(question) if t not in STOP and len(t) >= 3}
-            def score(sent: str):
-                s_set = {t for t in tokenize_words(sent) if t not in STOP and len(t) >= 3}
-                return (len(q_set & s_set), -len(sent))
-            sents.sort(key=score, reverse=True)
-            return sents[0]
-
-        sent = best_support_sentence(ctx_sel) or best_support_sentence(context_full) or ""
-        if not sent:
-            return True
-        
-
-        anchors = set()
-        anchors |= {m.group(0).lower().rstrip("'s") for m in re.finditer(r"\b[A-Z][a-z]{2,}\b", question)}
-        anchors |= {m.group(0).lower() for m in re.finditer(r"\b[A-Z]{2,}\b", question)}
-        anchors |= {re.sub(r"\D","", m.group(0)) for m in re.finditer(r"\b\d[\d,\.]*\b", question)}
-
-        # הפעלה שמרנית: anchors רק לשאלות "ישות" (אחרת זה מפיל תשובות נכונות)
-        is_entity_q = (
-            ql.startswith(("where", "who", "which"))
-            or ("which city" in ql) or ("which country" in ql) or ("which company" in ql)
-            or ("what is the name" in ql) or ql.startswith("what name")
-        )
-
-        sent_l = sent.lower()
-        if is_entity_q and anchors:
-            hit = 0
-            for a in anchors:
-                if not a:
-                    continue
-                if a.isdigit():
-                    if a in re.sub(r"\D","", sent_l):
-                        hit += 1
-                else:
-                    if re.search(r"\b" + re.escape(a) + r"\b", sent_l):
-                        hit += 1
-            if hit == 0:
-                return True
-
-
-        sent_l = sent.lower()
-        # past/future contradiction (common SQuAD2 trap)
-        if has_word(ql, "past") and has_word(sent_l, "future"):
-            return True
-        if has_word(ql, "future") and has_word(sent_l, "past"):
-            return True
-
-
-        # ---- 1) overlap gate (אבל לא לתת “פטור” לכל Proper Noun) ----
-        q_set = {t for t in tokenize_words(question) if t not in STOP and len(t) >= 3}
-        s_set = {t for t in tokenize_words(sent)     if t not in STOP and len(t) >= 3}
-
-        is_entity_q = (
-            ql.startswith(("where", "who")) or
-            "which city" in ql or "which country" in ql or "which company" in ql or
-            "what is the name" in ql or ql.startswith("what name")
-        )
-        expects_num = ql.startswith(("how many", "how much", "when")) or ("what year" in ql) or ("in what year" in ql)
-
-        if q_set and len(q_set & s_set) == 0:
-            # רק בשאלות ישות/מספר, אחרת זה בדרך כלל FP של NoAns
-            if not (is_entity_q or expects_num):
-                return True
-
-        # ---- 2) hard negation/qualifiers must appear (word-boundary!) ----
-        hard_in_q = set(tokenize_words(question)) & HARD_Q_WORDS
-        if hard_in_q:
-            s_words = set(tokenize_words(sent))
-            if (len(tokenize_words(span)) <= 6) and not (hard_in_q & s_words):
-                return True
-
-        # qualifiers that SQuAD2 loves to flip
-        qual_words = ["additional", "within", "short", "dependent", "required", "never"]
-        for w in qual_words:
-            if has_word(ql, w) and not has_word(sent_l, w):
-                # "dependent" is tricky because "independent" contains it as substring,
-                # but has_word() fixes that.
-                return True
-
-        # antonym traps
-        if has_word(ql, "dependent") and has_word(sent_l, "independent"):
-            return True
-        if has_word(ql, "short") and (has_word(sent_l, "long") or has_word(sent_l, "lengthy")):
-            return True
-
-        # ---- 3) definitional acronym questions: must actually define it ----
-        # e.g. "What does MAS stand for?"
-        if ("stand for" in ql) or ("stands for" in ql) or ("abbreviat" in ql):
-            acrs = re.findall(r"\b[A-Z]{2,10}\b", question)  # from original question casing
-            ok_acr = any(re.search(rf"\b{re.escape(a)}\b", sent, flags=re.IGNORECASE) for a in acrs) if acrs else False
-            ok_def = ("stand for" in sent_l) or ("stands for" in sent_l) or ("abbreviat" in sent_l) or ("short for" in sent_l)
-            if not (ok_acr and ok_def):
-                return True
-
-        # ---- 4) "extend from" trap: sentence must include "from" ----
-        if ("extend from" in ql) and not has_word(sent_l, "from"):
-            return True
-
-        # ---- 5) time/year/number constraints ----
-        if ("what year" in ql) or ("in what year" in ql) or ("which year" in ql):
-            if not YEAR_RE.search(span):
-                return True
-
-        if ql.startswith("when"):
-            has_year = YEAR_RE.search(span) is not None
-            has_month = any(m in span.lower() for m in MONTHS)
-            if not (has_year or has_month):
-                return True
-
-        if ql.startswith("how many") or ql.startswith("how much"):
-            if not looks_like_date_or_num(span):
-                return True
-
-        # ---- 6) numeric condition in question must appear in supporting sentence ----
-        q_nums = NUM_RE.findall(question)
-        q_nums = [n for n in q_nums if ("," in n) or (len(re.sub(r"\D", "", n)) >= 2)]
-        if q_nums:
-            sent_flat = sent_l.replace(",", "")
-            for n in q_nums:
-                if n.replace(",", "") not in sent_flat:
-                    return True
-
-        # ---- 7) list questions: single token answer is suspicious ----
-        if re.search(r"\b(two|three|four|examples)\b", ql):
-            toks = tokenize_words(span)
-            if len(toks) <= 2 and ("," not in span) and (" and " not in span.lower()):
-                return True
-
-        return False
     
 
     def looks_like_date_or_num(text: str) -> bool:
@@ -714,12 +779,10 @@ def squad_qa(data_filename):
             return True
         return False
 
-    # --------- retrieval ---------
-    from collections import Counter
-    import math
+    #  retrieval 
+ 
 
     def best_focus_sentence(ctx: str, question: str) -> str:
-        # בוחרת את המשפט עם הכי הרבה חפיפה למילות השאלה (תוכן)
         sents = re.split(r"(?<=[.!?])\s+|\n+", ctx or "")
         sents = [s.strip() for s in sents if s.strip()]
         if not sents:
@@ -741,8 +804,7 @@ def squad_qa(data_filename):
         )
 
     def build_focus_candidates(question: str, focus: str, max_len_words: int = 6):
-        # מייצרת candidates מהמשפט הכי רלוונטי גם אם אין overlap,
-        # אבל חותכת רעש: לא שומרת מועמדים של מילה אחת (אלא אם מספר/אקרונים/YesNo).
+   
         q_tokens = set(tokenize_words(question))
         fm = list(TOKEN_RE.finditer(focus or ""))
         out = set()
@@ -762,12 +824,10 @@ def squad_qa(data_filename):
                 if all(t in FOCUS_STOP for t in toks):
                     continue
 
-                # חייב להיות לפחות token "תוכני" חדש שלא מופיע בשאלה
                 if not any((t.isdigit() or len(t) >= 3) and t not in FOCUS_STOP and t not in q_tokens for t in toks):
                     continue
 
-                # פילטר: מילה אחת רק אם מספר/מספר-במילים/YESNO/אקרונים/Proper
-                # פילטר: מילה אחת — מותר בשאלות type/kind (כמו "rounded"), אחרת כמו קודם
+
                 if len(span.split()) == 1 and not expects_descriptor(question):
                     w = span.strip()
                     wl = w.lower()
@@ -782,7 +842,6 @@ def squad_qa(data_filename):
 
                 out.add(span)
 
-        # דרוג: מעדיף 2–6 מילים, ואז קצר יותר
         def rank(c: str):
             wc = len(c.split())
             return (0 if wc >= 2 else 1, wc, len(c))
@@ -811,7 +870,6 @@ def squad_qa(data_filename):
                 df[t] += 1
 
         def token_weight(t: str) -> float:
-            # טוקן שמופיע בהרבה משפטים הוא פחות אינפורמטיבי
             return 1.0 / (1.0 + math.log(1.0 + df[t]))
 
         scored = []
@@ -828,7 +886,6 @@ def squad_qa(data_filename):
         scored.sort(reverse=True)
         best_idx = scored[0][1]
 
-        # לוכדים שכנים סביב המשפט הכי טוב
         idxs = []
         for j in (best_idx - 1, best_idx, best_idx + 1):
             if 0 <= j < len(chunks):
@@ -841,13 +898,11 @@ def squad_qa(data_filename):
             if len(idxs) >= top_k:
                 break
 
-        # שומרים ייחודיות בלי לשבור סדר (בניגוד ל-sorted(set(...)))
         unique_idxs = []
         for i in idxs:
             if i not in unique_idxs:
                 unique_idxs.append(i)
 
-        # שמים את המשפט הכי רלוונטי בסוף, כדי שישרוד truncation_side="left"
         if best_idx in unique_idxs:
             unique_idxs = [i for i in unique_idxs if i != best_idx] + [best_idx]
 
@@ -862,7 +917,7 @@ def squad_qa(data_filename):
 
         return "\n".join(chosen) if chosen else context_full[:max_chars]
 
-    # --------- normalization / span utils ---------
+    # normalization / span utils 
     def normalize_for_match(s: str):
         s = (s or "").lower()
         s = re.sub(r"(?<=[a-z])\.(?=[a-z])", "", s)
@@ -921,7 +976,7 @@ def squad_qa(data_filename):
         span = (context_full[start_orig:end_orig + 1] or "").strip()
         return span if span else None
 
-    # --------- NEW: anti-echo helpers ---------
+    #  anti-echo helpers 
     def guess_entity_from_question(q: str) -> str | None:
         q = (q or "").strip()
         m = re.search(r"^(.*?)\s+is\s+an?\s+example", q, flags=re.IGNORECASE)
@@ -1045,14 +1100,14 @@ def squad_qa(data_filename):
 
         cands = set()
 
-        # --- years / dates ---
+        # years / dates 
         month_re = r"(?:january|february|march|april|may|june|july|august|september|october|november|december)"
         for m in re.finditer(rf"\b\d{{1,2}}\s+{month_re}\s+\d{{4}}\b", ctx, flags=re.IGNORECASE):
             cands.add(m.group(0))
         for m in re.finditer(r"\b(1[5-9]\d{2}|20\d{2})\b", ctx):
             cands.add(m.group(0))
 
-        # --- numbers ---
+        #  numbers 
         for m in re.finditer(r"\b\d+(?:,\d{3})+(?:\.\d+)?\b", ctx):
             cands.add(m.group(0))
         if expects_num and not expects_year:
@@ -1061,13 +1116,13 @@ def squad_qa(data_filename):
             for m in re.finditer(r"\b\d+(?:,\d{3})*(?:\.\d+)?\b", ctx):
                 cands.add(m.group(0))
 
-        # --- acronyms / proper nouns ---
+        #  acronyms / proper nouns 
         for m in re.finditer(r"\b(?:[A-Z]\.){2,}|[A-Z]{2,12}(?:-[A-Z0-9]{1,12})*\b", ctx):
             cands.add(m.group(0).replace(".",""))
         for m in re.finditer(r"\b[A-Z][A-Za-z]+(?:[-'][A-Za-z]+)?(?:\s+[A-Z][A-Za-z]+(?:[-'][A-Za-z]+)?){0,6}\b", ctx):
             cands.add(m.group(0).strip())
 
-        # --- ngrams with overlap (כמו אצלך) ---
+        #  ngrams with overlap 
         matches = list(TOKEN_RE.finditer(ctx))
         for i in range(len(matches)):
             for L in range(1, 11):
@@ -1087,7 +1142,6 @@ def squad_qa(data_filename):
                 span_content = set(t for t in span_low if (t.isdigit() or len(t) >= 3))
 
                 if q_set and not (span_content & q_set):
-                    # אם זו שאלה שמצפה לתיאור/סוג (type/kind), תני למועמד של מילה אחת (lowercase) לעבור
                     if expects_descriptor(question) and L == 1 and len(span_low[0]) >= 3 and span_low[0] not in STOP:
                         pass
                     elif not (L <= 3 and (any(ch.isdigit() for ch in span) or span[0].isupper())):
@@ -1102,7 +1156,7 @@ def squad_qa(data_filename):
 
                 cands.add(span)
 
-        # --- focus sentence relaxed candidates (החלק שמציל HasAns) ---
+        #  focus sentence relaxed candidates 
         focus = best_focus_sentence(ctx, question)
         focus_cands = build_focus_candidates(question, focus, max_len_words=6) if focus else []
 
@@ -1128,18 +1182,18 @@ def squad_qa(data_filename):
                 if cnum in q_nums_in_q and not re.fullmatch(r"(1[5-9]\d{2}|20\d{2})", cnum):
                     score -= 10.0
 
-            if re.fullmatch(r"[A-Z]", c):
-                score -= 6.0  # מוריד רעש של אות אחת
-
+            qlow = (question or "").lower()
+            mathy = any(w in qlow for w in ("integer","integers","multiplying","squaring","algorithm","complexity","turing","machine"))
+            if re.fullmatch(r"[A-Z]", c) and (not mathy):
+                score -= 6.0
             return score
 
         global_sorted = sorted(cands, key=cand_score, reverse=True)
 
-        # שילוב: קודם top גלובלי, ואז focus (כדי לא "לטבוע" במילות יחיד)
         final = []
         seen = set()
 
-        max_global = max(0, max_cands - 10)  # 10 focus candidates מובטחים
+        max_global = max(0, max_cands - 10)  # 10 focus candidates 
         for c in global_sorted:
             key = normalize_for_match(c)
             if not key or key in seen:
@@ -1174,7 +1228,7 @@ def squad_qa(data_filename):
         return False
 
 
-    # --------- prompting with FEW-SHOT ---------
+    #  prompting with FEW-SHOT
     SYSTEM_TEXT = (
     "You are a SQuAD2.0 EXTRACTIVE QA system. Use ONLY the provided context.\n"
     "Return ONLY the answer span copied verbatim from the context.\n"
@@ -1198,8 +1252,7 @@ def squad_qa(data_filename):
     def run_choice_prompt(question: str, ctx_sel: str, candidates: list[str]) -> str:
         cand_block = "\n".join([f"{i+1}. {c}" for i, c in enumerate(candidates)])
 
-        # לשמור את הקונטקסט קצר כדי לא להיחתך; בגלל truncation_side="left"
-        # אנחנו לוקחים את הסוף (שם שמנו את המשפט הכי רלוונטי).
+      
         ctx_short = (ctx_sel or "")[-1400:]
 
         messages = [
@@ -1222,7 +1275,7 @@ def squad_qa(data_filename):
         with torch.inference_mode():
             outputs = model.generate(
                 **inputs,
-                max_new_tokens=4,          # מספיק למספר
+                max_new_tokens=4,         
                 do_sample=False,
                 use_cache=True,
                 pad_token_id=tokenizer.eos_token_id,
@@ -1236,16 +1289,14 @@ def squad_qa(data_filename):
         resp = ans.strip()
         resp_norm = normalize_for_match(resp)
 
-        # 0) NO ANSWER מפורש
+        # NO ANSWER מפור
         if resp_norm in (normalize_for_match(NO_ANSWER_MARKER), "no answer"):
             return NO_ANSWER_MARKER
 
-        # 1) אם המודל החזיר את הטקסט של המועמד עצמו (נפוץ מאוד במספרים כמו 2010)
         for c in candidates:
             if normalize_for_match(c) == resp_norm:
                 return c
 
-        # 2) אחרת — ננסה לפרש מספר כאינדקס (רק אם הוא בטווח)
         m = re.search(r"\b(\d{1,3})\b", resp)
         if not m:
             return NO_ANSWER_MARKER
@@ -1285,14 +1336,14 @@ def squad_qa(data_filename):
             prompt_text,
             return_tensors="pt",
             truncation=True,
-            max_length=1024,   # חשוב: פחות חיתוכים
+            max_length=1024,   
             padding=False
         )
 
         with torch.inference_mode():
             outputs = model.generate(
                 **inputs,
-                max_new_tokens=32,   # צריך מקום ל-2 שורות
+                max_new_tokens=32,   
                 do_sample=False,
                 use_cache=True,
                 pad_token_id=tokenizer.eos_token_id,
@@ -1304,16 +1355,14 @@ def squad_qa(data_filename):
         if not text:
             return NO_ANSWER_MARKER
 
-        # 1) נסיון “רשמי”: למצוא שורה שמתחילה ב-Answer:
         m = re.search(r"(?im)^\s*answer\s*:\s*(.+?)\s*$", text)
         if m:
             ans = m.group(1).strip()
         else:
-            # 2) fallback: קחי את השורה הראשונה הלא-ריקה כתשובה
+            #  fallback
             first = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
             ans = re.sub(r"(?i)^\s*answer\s*:\s*", "", first).strip()
 
-        # אם המודל דחף גם “Evidence:” באותה שורה – לחתוך
         ans = re.split(r"(?i)\bevidence\s*:\s*", ans)[0].strip()
 
         ans = norm(ans)
@@ -1323,7 +1372,6 @@ def squad_qa(data_filename):
         if ans.upper() == "NO ANSWER" or "no answer" in ans.lower():
             return NO_ANSWER_MARKER
 
-        # אל תהיי אגרסיבית מדי עם אורך (32 לפעמים מפיל תשובות תקינות)
         if len(ans.split()) > 64:
             return NO_ANSWER_MARKER
 
@@ -1344,13 +1392,12 @@ def squad_qa(data_filename):
         q_set = set(q_tokens)
         a_set = set(a_tokens)
 
-        # יותר אגרסיבי: גם תשובות “ארוכות-בינוניות” שהן הדבקה מהשאלה
         if len(a_set) <= 10:
             overlap_ratio = len(a_set & q_set) / max(1, len(a_set))
             if overlap_ratio >= 0.80:
                 return True
 
-        # 4-gram רציף מהתשובה שמופיע בשאלה
+        # 4-gram 
         if len(a_tokens) >= 4:
             q_join = " ".join(q_tokens)
             for i in range(len(a_tokens) - 3):
@@ -1363,21 +1410,42 @@ def squad_qa(data_filename):
 
     def is_entity_question(question: str) -> bool:
         ql = (question or "").lower().strip()
-        return (
-            ql.startswith(("who", "where", "which"))
-            or ("what is the name" in ql)
-            or ("which city" in ql) or ("which country" in ql) or ("which company" in ql)
-            or ql.startswith("what name")
-        )
 
+        if ql.startswith(("who", "where", "which")):
+            return True
+        if ("what is the name" in ql) or ql.startswith("what name"):
+            return True
 
+        # "what <event/entity> ..." patterns
+        if ql.startswith("what "):
+            if re.search(r"\bwhat\s+\w+\s+earthquake\b", ql) or re.search(r"\bwhat\s+earthquake\b", ql):
+                return True
+            if re.search(r"\bwhat\s+(problem|region|district|machine|alphabet|standard|theorem|model)\b", ql):
+                return True
 
-    # --------- MAIN LOGIC ---------
+        return False
+
+    def clean_llm_answer_for_align(ans: str) -> str:
+        ans = (ans or "").strip()
+
+        # Remove common prefixes
+        ans = re.sub(r'(?i)^\s*(the\s+answer\s+is\s*:?\s*)', '', ans).strip()
+        ans = re.sub(r'(?i)^\s*answer\s*:\s*', '', ans).strip()
+
+        # Strip quotes
+        ans = ans.strip().strip('"').strip("'").strip()
+
+        # Remove leading article (helps "A non-deterministic ..." vs context)
+        ans = re.sub(r'(?i)^(a|an|the)\s+', '', ans).strip()
+
+        return ans
+
+    #  MAIN LOGIC 
     def model_answer(question: str, context_full: str, do_debug: bool = False) -> str:
         question = question or ""
         context_full = context_full or ""
 
-        # -------------------- tiny helpers --------------------
+        # helpers
         def dbg(*a):
             if do_debug:
                 print(*a)
@@ -1418,12 +1486,26 @@ def squad_qa(data_filename):
 
             # require at least 2 content overlaps (or 1 for very short “type/kind” answers)
             span_toks = tokenize_words(span)
-            if expects_descriptor(question) and len(span_toks) == 1:
+            if len(span_toks) <= 4:
                 return ov >= 1
             return ov >= 2
 
-        # -------------------- RB quick wins --------------------
+
         rb = rule_based_answer(question, context_full)
+
+                # if rule-based found something, return it immediately (after alignment)
+        if rb:
+            aligned_rb = extract_exact_span_from_context(rb, context_full)
+            if aligned_rb is None:
+                aligned_rb, _ = best_fuzzy_span(rb, context_full, threshold=0.60)
+
+            if aligned_rb is not None:
+                aligned_rb = postprocess_span(question, context_full, aligned_rb)
+                if (not is_echo_like(question, aligned_rb)) and (not should_abstain(question, context_full, context_full, aligned_rb)):
+                    if do_debug:
+                        print("[DECISION] ACCEPT RULE-BASED")
+                    return aligned_rb
+
 
         # "What are X,Y,Z?" => category before "of X"
         ent = guess_entity_from_question(question)
@@ -1433,7 +1515,7 @@ def squad_qa(data_filename):
                 dbg("[DECISION] CATEGORY LABEL =", repr(label))
                 return label
 
-        # -------------------- Extractive QA first --------------------
+        #  Extractive QA first 
         qa_ans, qa_score, ctx_sel = qa_extractive_answer(question, context_full)  # uses ctx_sel internally
         ent_q = is_entity_question(question)
 
@@ -1445,7 +1527,7 @@ def squad_qa(data_filename):
         dbg("[Q]", question)
         dbg(f"[QA] ans={repr(qa_ans)} score={qa_score:.3f} accept_thr={thr_accept:.2f} noans_thr={thr_noans:.2f}")
 
-        # IMPORTANT: early NOANS only if (low score) AND (can't align) AND (not lexically supported)
+        # early NOANS only if (low score) AND (can't align) AND (not lexically supported)
         early_noans = False
         aligned_q = None
 
@@ -1457,9 +1539,14 @@ def squad_qa(data_filename):
                 aligned_q = postprocess_span(question, context_full, aligned_q)
                 dbg("[QA] aligned:", repr(aligned_q))
 
-        if qa_score <= thr_noans:
-            if (not aligned_q) or (not lexical_confident_accept(aligned_q, ctx_sel)):
-                early_noans = True
+        #  EARLY NO ANSWER 
+        if (qa_score <= thr_noans) and (not ent_q):
+            if not qa_ans:
+                return NO_ANSWER_MARKER
+
+            if (aligned_q is None) or (not lexical_confident_accept(aligned_q, ctx_sel)):
+                return NO_ANSWER_MARKER
+
 
         if early_noans:
             dbg("[DECISION] EARLY NO ANSWER (low score + weak support)")
@@ -1485,7 +1572,7 @@ def squad_qa(data_filename):
                 dbg("[DECISION] ACCEPT QA (lexical rescue)")
                 return aligned_q
 
-        # -------------------- Fallback pipeline --------------------
+        #  Fallback pipeline
         if not (ctx_sel or "").strip():
             ctx_sel = select_relevant_context(question, context_full, top_k=10, max_chars=2800)
 
@@ -1522,15 +1609,25 @@ def squad_qa(data_filename):
                         else:
                             dbg("[CHOICE] rejected by guards")
 
-        # (2) llama span fallback
+        #  llama span fallback
         ans1 = run_one_prompt(question, ctx_sel, force_copy=True)
-        dbg("[LLAMA] raw:", repr(ans1))
+        if do_debug:
+            print("[LLAMA] raw:", repr(ans1))
+
+        if ans1 == NO_ANSWER_MARKER:
+            if do_debug:
+                print("[DECISION] FINAL NO ANSWER (LLAMA says)")
+            return NO_ANSWER_MARKER
+
+        ans1_clean = clean_llm_answer_for_align(ans1)
+        if do_debug and ans1_clean != ans1:
+            print("[LLAMA] cleaned:", repr(ans1_clean))
 
         if ans1 == NO_ANSWER_MARKER:
             dbg("[DECISION] FINAL NO ANSWER (LLAMA says)")
             return NO_ANSWER_MARKER
 
-        exact = extract_exact_span_from_context(ans1, context_full)
+        exact = extract_exact_span_from_context(ans1_clean, context_full)
         if exact is not None:
             exact = postprocess_span(question, context_full, exact)
             dbg("[LLAMA] exact:", repr(exact))
@@ -1547,14 +1644,14 @@ def squad_qa(data_filename):
             return exact
 
         # fuzzy fallback
-        ans_tokens = tokenize_words(ans1)
+        ans_tokens = tokenize_words(ans1_clean)
         local_thresh = FINAL_SPAN_THRESHOLD
         if len(ans_tokens) <= 2:
             local_thresh = max(local_thresh, 0.76)
         elif len(ans_tokens) <= 4:
             local_thresh = max(local_thresh, 0.69)
 
-        fuzzy, _ = best_fuzzy_span(ans1, context_full, threshold=local_thresh)
+        fuzzy, _ = best_fuzzy_span(ans1_clean, context_full, threshold=local_thresh)
         if fuzzy is not None:
             fuzzy = postprocess_span(question, context_full, fuzzy)
             dbg("[LLAMA] fuzzy:", repr(fuzzy))
@@ -1574,24 +1671,23 @@ def squad_qa(data_filename):
         return NO_ANSWER_MARKER
 
 
-    # --------- loop ---------
+    #  loop 
     final_answers = []
-    do_debug = True   # או False
+    do_debug = False  
 
     total = len(df)
 
     for i, (_, row) in enumerate(df.iterrows(), start=1):
         context = row.get("context", "")
         question = row.get("question", "")
-        final_answers.append(model_answer(question, context, do_debug=False))
+        final_answers.append(model_answer(question, context))
 
         if i % 20 == 0:
             print(f"processed {i}/{total}")
 
     df["final answer"] = final_answers
 
-    #out_filename = data_filename.replace(".csv", "-results.csv")
-    out_filename = data_filename.replace(".csv", f"-results-{int(time.time())}.csv")
+    out_filename = data_filename.replace(".csv", "-results.csv")
 
     df.to_csv(out_filename, index=False)
 
@@ -1605,8 +1701,7 @@ if __name__ == '__main__':
         config = json.load(json_file)
 
     data = pd.read_csv(config['data'])
-    #sample = data.sample(n=config['sample_for_solution'])  להוציא מהערה
-    sample = data.sample(n=config['sample_for_solution'], random_state=42) #למחוק
+    sample = data.sample(n=config['sample_for_solution']) 
 
     sample_filename = config['data'].replace('.csv', '-sample.csv')
     sample.to_csv(sample_filename, index=False)
