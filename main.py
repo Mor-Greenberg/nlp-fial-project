@@ -8,15 +8,37 @@ import torch
 from collections import Counter
 import math
 torch.set_default_device('cpu')
+from transformers import pipeline
 
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from utils.evaluate_results import NO_ANSWER_MARKER, evaluate_results
 
-from transformers import pipeline
+"""
+Production-style SQuAD 2.0 extractive QA pipeline.
+
+This module implements an extractive QA system for SQuAD2-style CSV input.
+It outputs a CSV with a `final answer` column containing either:
+- an answer span copied verbatim from the original context, or
+- the exact marker `NO ANSWER`.
+
+Main components:
+- Context selection (sentence/chunk retrieval) to reduce noise & truncation.
+- Extractive QA stage (RoBERTa SQuAD2) producing (answer, confidence).
+- Guardrails (abstention rules) to reduce false positives on No-Answer cases.
+- LLM fallback (Llama) constrained to extractive behavior + alignment back to context.
+- CPU optimizations: thread limiting + dynamic quantization for Linear layers.
+
+External requirements:
+- HuggingFace access approval for the Meta Llama model repository .
+"""
+
+
+
+#  QA Baseline 
+# RoBERTa QA model that supports impossible answers .
+# Used as the first (fast) stage and provides both span + confidence score.
 
 QA_MODEL_NAME = "deepset/roberta-base-squad2"
-
-from transformers import pipeline
 
 qa_pipe = pipeline(
     "question-answering",
@@ -25,8 +47,6 @@ qa_pipe = pipeline(
     device=-1,
     handle_impossible_answer=True
 )
-
-
 
 
 # Model Loading & Optimization 
@@ -54,17 +74,48 @@ model = torch.quantization.quantize_dynamic(model, {torch.nn.Linear}, dtype=torc
 
 def squad_qa(data_filename):
 
-    QA_ACCEPT_SCORE_ENTITY = 0.60
+
+    """
+    Run the QA pipeline on a SQuAD2-style CSV file and write predictions to disk.
+
+    Parameters-
+    data_filename : str
+        Path to an input CSV file containing at least:
+        - "context": the passage
+        - "question": the question
+        - "is_impossible": whether the example is unanswerable (used only for analysis/logging)
+
+    Returns-
+    str
+        Path to the output CSV file. 
+
+    High-Level Pipeline-
+    For each (question, context):
+    1) Rule-based shortcuts for a few frequent patterns (optional quick wins).
+    2) Extractive QA with RoBERTa over a selected subset of the context.
+       - If confidence is high and guardrails pass: accept.
+       - If confidence is very low and lexical support is weak: return NO ANSWER.
+    3) LLM fallback (Llama) constrained to extractive output:
+       - Generate an answer from the selected context.
+       - Align the generated text back to an exact span in the full context
+         (exact match; if not found, fuzzy token-F1 match).
+       - Apply guardrails; otherwise abstain.
+
+    The system is conservative by design to improve performance on SQuAD2 "No Answer".
+    """
+
+    # Minimum RoBERTa confidence to accept a span without using LLM fallback.
+    QA_ACCEPT_SCORE_ENTITY = 0.60 
     QA_ACCEPT_SCORE_OTHER  = 0.40
 
+    # Early abstention when confidence is extremely low and lexical support is weak.
     QA_EARLY_NOANS_ENTITY = 0.20   
     QA_EARLY_NOANS_OTHER  = 0.05  
 
-
+    # Minimum token-F1 threshold for fuzzy alignment of LLM output back to context.
     FINAL_SPAN_THRESHOLD = 0.70
   
 
-    print("[final ran]", QA_ACCEPT_SCORE_OTHER, QA_EARLY_NOANS_OTHER)
 
 
     df = pd.read_csv(data_filename)
@@ -73,6 +124,8 @@ def squad_qa(data_filename):
 
 
     # text utils
+
+    # Normalize a short model output line.
     def norm(s: str) -> str:
         s = (s or "").strip()
         s = re.sub(r"\s+", " ", s)
@@ -83,6 +136,7 @@ def squad_qa(data_filename):
         r"(?:[A-Za-z](?:\.[A-Za-z])+\.?)|[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*"
     )
 
+    #Tokenize text into normalized word-like tokens for overlap checks.
     def tokenize_words(s: str):
         toks = []
         for m in TOKEN_RE.finditer(s or ""):
@@ -91,6 +145,7 @@ def squad_qa(data_filename):
                 toks.append(t)
         return toks
 
+    # Split context into sentence-like chunks for retrieval. Splits by punctuation boundaries and newlines.
     def split_chunks(context: str):
         chunks = re.split(r"(?<=[\.\!\?\;\:])\s+|\n+", context or "")
         return [c.strip() for c in chunks if c.strip()]
@@ -125,7 +180,7 @@ def squad_qa(data_filename):
         "there","here","then","than","this","these","those"
     }
 
-
+    #Decide whether to reject a candidate span and output NO ANSWER. This function is the main false-positive filter
     def should_abstain(question: str, context_full: str, ctx_sel: str, span: str) -> bool:
         """
         True => return NO ANSWER
@@ -394,6 +449,8 @@ def squad_qa(data_filename):
 
         return False
     
+
+    # Lightweight pattern-based extractor for recurring question types.
     def rule_based_answer(question: str, context_full: str) -> str | None:
         q = question or ""
         ql = q.lower()
@@ -512,10 +569,12 @@ def squad_qa(data_filename):
 
     
     DIRECTION_WORDS = {"north","south","southern","northern","eastern","western","central"}
-
+    
+    #Strip common leading/trailing punctuation/quotes/whitespace.
     def clean_edges(s: str) -> str:
         return (s or "").strip(" \t\r\n\"'“”‘’.,;:()[]{}")
 
+    #Expand a location span inside a sentence by absorbing adjacent proper nouns and direction words (e.g., 'Northern', 'West').
     def expand_where_span(span: str, sent: str) -> str:
         if not sent or not span or span not in sent:
             return span
@@ -560,7 +619,7 @@ def squad_qa(data_filename):
 
         return clean_edges(sent[left:right])
     
-
+    #Run RoBERTa SQuAD2 extractive QA on a retrieved subset of the context.
     def qa_extractive_answer(question: str, context_full: str):
         ctx_sel = select_relevant_context(question, context_full, top_k=10, max_chars=2800)
         if not ctx_sel.strip():
@@ -572,7 +631,7 @@ def squad_qa(data_filename):
 
         return (ans, score, ctx_sel)
 
-
+    # Post-process an aligned span to better match question intent.
     def postprocess_span(question: str, context_full: str, span: str) -> str:
         span = clean_edges(span)
         ql = (question or "").lower().strip()
@@ -603,10 +662,6 @@ def squad_qa(data_filename):
             if m:
                 return m.group(0)
             
-
-        
-
-
         if ("what kind" in ql) or ("what type" in ql) or ("what sort" in ql):
             toks_ = span.split()
             for L in range(1, 4):
@@ -729,25 +784,12 @@ def squad_qa(data_filename):
 
 
 
-    def sentence_containing_span(context: str, span: str) -> str:
-        if not context or not span:
-            return ""
-        idx = context.lower().find(span.lower())
-        if idx == -1:
-            return ""
-        start = 0
-        for m in re.finditer(r"[.!?]\s+|\n+", context):
-            end = m.end()
-            if idx < end:
-                return context[start:end].strip()
-            start = end
-        return context[start:].strip()
-
-
+    #Split context into sentence-like strings using punctuation/newlines.
     def all_sentences(context: str):
         parts = re.split(r"(?<=[.!?])\s+|\n+", context or "")
         return [p.strip() for p in parts if p.strip()]
 
+    #Among sentences containing `span`, choose the one with highest token overlap with the question (ties broken by shorter sentence).
     def sentence_containing_span_best(context: str, span: str, question: str) -> str:
         if not context or not span:
             return ""
@@ -768,8 +810,7 @@ def squad_qa(data_filename):
 
 
 
-    
-
+    # Heuristic: return True if text contains digits, month names, or number words.
     def looks_like_date_or_num(text: str) -> bool:
         if re.search(r"\d", text):
             return True
@@ -781,7 +822,7 @@ def squad_qa(data_filename):
 
     #  retrieval 
  
-
+    #Pick the single most relevant sentence to the question by token overlap. Used to generate additional relaxed candidates when global overlap is weak.
     def best_focus_sentence(ctx: str, question: str) -> str:
         sents = re.split(r"(?<=[.!?])\s+|\n+", ctx or "")
         sents = [s.strip() for s in sents if s.strip()]
@@ -796,6 +837,7 @@ def squad_qa(data_filename):
         sents.sort(key=score, reverse=True)
         return sents[0]
 
+    #Detect 'type/kind/sort' questions where a short descriptor may be valid.
     def expects_descriptor(question: str) -> bool:
         ql = (question or "").lower()
         return (
@@ -803,6 +845,7 @@ def squad_qa(data_filename):
             ("kind of" in ql) or ("type of" in ql) or ("sort of" in ql)
         )
 
+    #Generate candidate spans from the most relevant sentence even if global overlap is weak.
     def build_focus_candidates(question: str, focus: str, max_len_words: int = 6):
    
         q_tokens = set(tokenize_words(question))
@@ -848,6 +891,16 @@ def squad_qa(data_filename):
         return sorted(out, key=rank)
 
 
+    # Retrieve a compact context subset for faster and more reliable inference.
+    # Central safety mechanism for SQuAD2.0:
+    # Reject candidate spans if they:
+    # - violate required qualifiers (e.g., dependent vs independent),
+    # - fail year/number constraints,
+    # - contradict the question (past vs future),
+    # - miss essential anchors from the question,
+    # - are likely a false positive.
+    # If rejected -> return "NO ANSWER".
+
     def select_relevant_context(question: str, context_full: str, top_k: int = 10, max_chars: int = 2600) -> str:
         context_full = context_full or ""
 
@@ -891,7 +944,6 @@ def squad_qa(data_filename):
             if 0 <= j < len(chunks):
                 idxs.append(j)
 
-        # מוסיפים עוד משפטים טובים
         for _, idx in scored[1:]:
             if idx not in idxs:
                 idxs.append(idx)
@@ -925,7 +977,7 @@ def squad_qa(data_filename):
         s = re.sub(r"\s+", " ", s).strip()
         return s
 
-
+    # Build (normalized_text, index_map) to map positions in normalized text back to indices in the original string.
     def build_norm_map(original: str):
         norm_chars = []
         idx_map = []
@@ -956,6 +1008,7 @@ def squad_qa(data_filename):
 
         return joined[left:right + 1], idx_map[left:right + 1]
 
+    # Align `pred` back to an exact span in `context_full` using normalized mapping.
     def extract_exact_span_from_context(pred: str, context_full: str):
         pred_n = normalize_for_match(pred)
         if not pred_n:
@@ -977,6 +1030,8 @@ def squad_qa(data_filename):
         return span if span else None
 
     #  anti-echo helpers 
+
+    # Extract a likely entity/list-head from specific question
     def guess_entity_from_question(q: str) -> str | None:
         q = (q or "").strip()
         m = re.search(r"^(.*?)\s+is\s+an?\s+example", q, flags=re.IGNORECASE)
@@ -1021,7 +1076,9 @@ def squad_qa(data_filename):
 
         return span if span else None
 
-    # --------- NEW: fuzzy alignment helpers ---------
+    #  fuzzy alignment helpers 
+
+    #Tokenize text while keeping character spans for each token.
     def tokenize_with_spans(text: str):
         spans = []
         tokens = []
@@ -1031,6 +1088,7 @@ def squad_qa(data_filename):
             spans.append((m.start(), m.end()))
         return tokens, spans
 
+    # Compute token-level F1 overlap between two token sequences.
     def token_f1(a_tokens, b_tokens):
         if not a_tokens or not b_tokens:
             return 0.0
@@ -1043,6 +1101,7 @@ def squad_qa(data_filename):
         r = common / len(a_tokens)
         return 2 * p * r / (p + r)
 
+    # Align a prediction back to context using sliding-window token F1.
     def best_fuzzy_span(pred: str, context_full: str, threshold: float):
         pred_tokens = tokenize_words(pred)
         if not pred_tokens:
@@ -1080,7 +1139,7 @@ def squad_qa(data_filename):
         return (span if span else None), best_score
     
 
-
+    #Build a ranked list of extractive candidate spans from the selected context.
     def build_candidates(question: str, ctx: str, max_cands: int = 24):
         ql = (question or "").lower().strip()
 
@@ -1248,7 +1307,7 @@ def squad_qa(data_filename):
         "0 = NO ANSWER\n"
         "1..N = the chosen candidate index\n"
     )
-
+    #Ask the LLM to choose a candidate index (or 0 for NO ANSWER).
     def run_choice_prompt(question: str, ctx_sel: str, candidates: list[str]) -> str:
         cand_block = "\n".join([f"{i+1}. {c}" for i, c in enumerate(candidates)])
 
@@ -1307,6 +1366,7 @@ def squad_qa(data_filename):
             return candidates[k - 1]
         return NO_ANSWER_MARKER
 
+    #Ask the LLM for an extractive answer span from `context`.
     def run_one_prompt(question: str, context: str, force_copy: bool) -> str:
         context = (context or "")
         question = (question or "")
@@ -1377,7 +1437,7 @@ def squad_qa(data_filename):
 
         return ans
 
-  
+    #Detect answer strings that look like copied fragments from the question.
     def is_echo_like(question: str, ans: str) -> bool:
         a_tokens = tokenize_words(ans)
         if not a_tokens:
@@ -1407,7 +1467,7 @@ def squad_qa(data_filename):
 
         return False
 
-
+    #detect questions that typically expect entity-like answers
     def is_entity_question(question: str) -> bool:
         ql = (question or "").lower().strip()
 
@@ -1425,6 +1485,7 @@ def squad_qa(data_filename):
 
         return False
 
+    #Normalize LLM answer text prior to alignment.
     def clean_llm_answer_for_align(ans: str) -> str:
         ans = (ans or "").strip()
 
@@ -1440,18 +1501,21 @@ def squad_qa(data_filename):
 
         return ans
 
-    #  MAIN LOGIC 
-    def model_answer(question: str, context_full: str, do_debug: bool = False) -> str:
+    #  Main Decision Function 
+    # model_answer() orchestrates the full pipeline:
+    # (1) rule-based quick wins
+    # (2) extractive QA stage with score thresholds
+    # (3) conservative early abstention for low-confidence cases
+    # (4) optional candidate-choice stage (if enabled)
+    # (5) Llama constrained fallback + alignment + guardrails.
+    
+    def model_answer(question: str, context_full: str) -> str:
         question = question or ""
         context_full = context_full or ""
 
         # helpers
-        def dbg(*a):
-            if do_debug:
-                print(*a)
 
-        def has_word(text: str, w: str) -> bool:
-            return re.search(rf"\b{re.escape(w)}\b", (text or "").lower()) is not None
+    
 
         def best_support_sentence(text: str, span: str) -> str:
             sp = (span or "").lower()
@@ -1502,8 +1566,6 @@ def squad_qa(data_filename):
             if aligned_rb is not None:
                 aligned_rb = postprocess_span(question, context_full, aligned_rb)
                 if (not is_echo_like(question, aligned_rb)) and (not should_abstain(question, context_full, context_full, aligned_rb)):
-                    if do_debug:
-                        print("[DECISION] ACCEPT RULE-BASED")
                     return aligned_rb
 
 
@@ -1512,7 +1574,6 @@ def squad_qa(data_filename):
         if ent:
             label = extract_label_before_of(ent, context_full)
             if label:
-                dbg("[DECISION] CATEGORY LABEL =", repr(label))
                 return label
 
         #  Extractive QA first 
@@ -1522,10 +1583,6 @@ def squad_qa(data_filename):
         # thresholds
         thr_accept = QA_ACCEPT_SCORE_ENTITY if ent_q else QA_ACCEPT_SCORE_OTHER
         thr_noans  = QA_EARLY_NOANS_ENTITY  if ent_q else QA_EARLY_NOANS_OTHER
-
-        dbg("\n" + "=" * 80)
-        dbg("[Q]", question)
-        dbg(f"[QA] ans={repr(qa_ans)} score={qa_score:.3f} accept_thr={thr_accept:.2f} noans_thr={thr_noans:.2f}")
 
         # early NOANS only if (low score) AND (can't align) AND (not lexically supported)
         early_noans = False
@@ -1537,7 +1594,6 @@ def squad_qa(data_filename):
                 aligned_q, _ = best_fuzzy_span(qa_ans, context_full, threshold=0.60)
             if aligned_q is not None:
                 aligned_q = postprocess_span(question, context_full, aligned_q)
-                dbg("[QA] aligned:", repr(aligned_q))
 
         #  EARLY NO ANSWER 
         if (qa_score <= thr_noans) and (not ent_q):
@@ -1549,7 +1605,6 @@ def squad_qa(data_filename):
 
 
         if early_noans:
-            dbg("[DECISION] EARLY NO ANSWER (low score + weak support)")
             return NO_ANSWER_MARKER
 
         # If QA produced something alignable: decide accept
@@ -1557,19 +1612,15 @@ def squad_qa(data_filename):
             # never bypass should_abstain — it protects NoAns
             if qa_score >= thr_accept:
                 if (not is_echo_like(question, aligned_q)) and (not should_abstain(question, context_full, ctx_sel, aligned_q)):
-                    dbg("[DECISION] ACCEPT QA")
                     return aligned_q
-                else:
-                    dbg("[QA] rejected by guards (echo/abstain)")
+
 
             # High-confidence override (BUT still must pass should_abstain)
             if qa_score >= 0.90 and (not is_echo_like(question, aligned_q)) and (not should_abstain(question, context_full, ctx_sel, aligned_q)):
-                dbg("[DECISION] ACCEPT QA (high-confidence override)")
                 return aligned_q
 
             # Low-score rescue for HasAns: if lexically very supported and guards allow it
             if lexical_confident_accept(aligned_q, ctx_sel) and (not is_echo_like(question, aligned_q)) and (not should_abstain(question, context_full, ctx_sel, aligned_q)):
-                dbg("[DECISION] ACCEPT QA (lexical rescue)")
                 return aligned_q
 
         #  Fallback pipeline
@@ -1583,16 +1634,10 @@ def squad_qa(data_filename):
                 candidates = [rb] + candidates
                 candidates = candidates[:24]
 
-            if do_debug and candidates:
-                dbg("[CHOICE] candidates (top 8):")
-                for j, c in enumerate(candidates[:8], start=1):
-                    dbg(f"  {j}. {c}")
-                if len(candidates) > 8:
-                    dbg("  ...")
+
 
             if candidates:
                 ans = run_choice_prompt(question, ctx_sel, candidates)
-                dbg("[CHOICE] picked:", repr(ans))
 
                 if ans != NO_ANSWER_MARKER:
                     aligned = extract_exact_span_from_context(ans, context_full)
@@ -1601,46 +1646,35 @@ def squad_qa(data_filename):
 
                     if aligned is not None:
                         aligned = postprocess_span(question, context_full, aligned)
-                        dbg("[CHOICE] aligned:", repr(aligned))
 
                         if (not is_echo_like(question, aligned)) and (not should_abstain(question, context_full, ctx_sel, aligned)):
-                            dbg("[DECISION] ACCEPT CHOICE")
                             return aligned
-                        else:
-                            dbg("[CHOICE] rejected by guards")
+
 
         #  llama span fallback
         ans1 = run_one_prompt(question, ctx_sel, force_copy=True)
-        if do_debug:
-            print("[LLAMA] raw:", repr(ans1))
+
 
         if ans1 == NO_ANSWER_MARKER:
-            if do_debug:
-                print("[DECISION] FINAL NO ANSWER (LLAMA says)")
+
             return NO_ANSWER_MARKER
 
         ans1_clean = clean_llm_answer_for_align(ans1)
-        if do_debug and ans1_clean != ans1:
-            print("[LLAMA] cleaned:", repr(ans1_clean))
+
 
         if ans1 == NO_ANSWER_MARKER:
-            dbg("[DECISION] FINAL NO ANSWER (LLAMA says)")
             return NO_ANSWER_MARKER
 
         exact = extract_exact_span_from_context(ans1_clean, context_full)
         if exact is not None:
             exact = postprocess_span(question, context_full, exact)
-            dbg("[LLAMA] exact:", repr(exact))
 
             if is_echo_like(question, exact):
-                dbg("[LLAMA] echo -> NO ANSWER")
                 return NO_ANSWER_MARKER
 
             if should_abstain(question, context_full, ctx_sel, exact):
-                dbg("[LLAMA] abstain -> NO ANSWER")
                 return NO_ANSWER_MARKER
 
-            dbg("[DECISION] ACCEPT LLAMA EXACT")
             return exact
 
         # fuzzy fallback
@@ -1654,26 +1688,20 @@ def squad_qa(data_filename):
         fuzzy, _ = best_fuzzy_span(ans1_clean, context_full, threshold=local_thresh)
         if fuzzy is not None:
             fuzzy = postprocess_span(question, context_full, fuzzy)
-            dbg("[LLAMA] fuzzy:", repr(fuzzy))
 
             if is_echo_like(question, fuzzy):
-                dbg("[LLAMA] echo -> NO ANSWER")
                 return NO_ANSWER_MARKER
 
             if should_abstain(question, context_full, ctx_sel, fuzzy):
-                dbg("[LLAMA] abstain -> NO ANSWER")
                 return NO_ANSWER_MARKER
 
-            dbg("[DECISION] ACCEPT LLAMA FUZZY")
             return fuzzy
 
-        dbg("[DECISION] FINAL NO ANSWER (no alignment)")
         return NO_ANSWER_MARKER
 
 
     #  loop 
     final_answers = []
-    do_debug = False  
 
     total = len(df)
 
@@ -1701,12 +1729,11 @@ if __name__ == '__main__':
         config = json.load(json_file)
 
     data = pd.read_csv(config['data'])
-    sample = data.sample(n=config['sample_for_solution']) 
-
+    sample = data.sample(n=config['sample_for_solution'])  # for grading will be replaced with 'sample_for_grading'
     sample_filename = config['data'].replace('.csv', '-sample.csv')
     sample.to_csv(sample_filename, index=False)
 
-    out_filename = squad_qa(sample_filename) 
+    out_filename = squad_qa(sample_filename)  # todo: the function you implement
 
     eval_out = evaluate_results(out_filename, final_answer_column='final answer')
     eval_out_list = [str((k, round(v, 3))) for (k, v) in eval_out.items()]
