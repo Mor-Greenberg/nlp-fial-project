@@ -655,7 +655,7 @@ def squad_qa(data_filename):
         m = re.search(r"\b(" + "|".join(sorted(NUMBER_WORDS)) + r")\b", span, flags=re.IGNORECASE)
         if m:
             return m.group(1)
-        # ranking => רק ordinal
+        # ranking =>  ordinal only
         if any(k in ql for k in ("rank", "ranking", "busiest", "position", "order")):
             sent = sentence_containing_span_best(context_full, span, question) or span
             m = re.search(r"\b(" + "|".join(sorted(ORDINALS)) + r")\b", sent, flags=re.IGNORECASE)
@@ -1348,7 +1348,7 @@ def squad_qa(data_filename):
         resp = ans.strip()
         resp_norm = normalize_for_match(resp)
 
-        # NO ANSWER מפור
+        # NO ANSWER
         if resp_norm in (normalize_for_match(NO_ANSWER_MARKER), "no answer"):
             return NO_ANSWER_MARKER
 
